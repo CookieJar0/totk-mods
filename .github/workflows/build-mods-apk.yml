@@ -112,3 +112,5 @@ jobs:
           path: games/totk/build/release/logs
           if-no-files-found: ignore
           retention-days: 14
+
+# Trigger the first cloud build.
