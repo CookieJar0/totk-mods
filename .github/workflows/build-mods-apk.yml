@@ -1,0 +1,114 @@
+# Builds a test APK with code-mod (subsdk) support. No game files or keys are used or included.
+name: Build test APK (code mods)
+
+on:
+  push:
+    branches:
+      - 'apk-build/**'
+    paths:
+      - '.github/workflows/build-mods-apk.yml'
+      - 'totk-android-1.3.0-subsdk-mods.patch'
+      - 'games/totk/**'
+      - 'tests/**'
+  workflow_dispatch:
+    inputs:
+      install:
+        description: How the APK installs
+        type: choice
+        options:
+          - beside the official app
+          - in place of the official app
+        default: beside the official app
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Add code-mod support to the source
+        run: |
+          if [ -f games/totk/runtime/plugins.c ]; then
+            echo "Already in the source."
+          else
+            git apply --check totk-android-1.3.0-subsdk-mods.patch
+            git apply totk-android-1.3.0-subsdk-mods.patch
+          fi
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android NDK r28 and Python build dependency
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358"
+          pip install cryptography==50.0.2
+
+      - name: Retrieve the pinned driver and translator from official TotK Native 1.3.0 release
+        run: |
+          mkdir -p "$RUNNER_TEMP/official"
+          cd "$RUNNER_TEMP/official"
+          curl -fL --retry 3 -o official.apk https://github.com/AurelioB/totk-android/releases/download/v1.3.0/TotK-Native-1.3.0.apk
+          echo "bb942e2240cb2b6a3e4d6b69738f06db03e61a093e3fb8f43e4feae20bcf3c5b  official.apk" | sha256sum -c -
+          unzip -q official.apk lib/arm64-v8a/libtotk_turnip.so lib/arm64-v8a/libtotk_xlate.so
+
+      - name: Restore or create a test signing key
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/signing
+          key: totk-test-signing-key-1
+
+      - name: Prepare signing key
+        run: |
+          mkdir -p "$RUNNER_TEMP/signing"
+          cd "$RUNNER_TEMP/signing"
+          if [ ! -f key.pem ]; then
+            openssl req -x509 -newkey rsa:3072 -nodes -keyout key.pem -out cert.pem -days 10000 -subj /CN=totk-test 2>/dev/null
+            cat key.pem cert.pem > combined.pem
+            mv combined.pem key.pem
+            rm cert.pem
+            echo "::notice::A new test signing key was created. If an earlier cache expired, uninstall the older test APK before installing this one."
+          fi
+
+      - name: Give the side-by-side APK its own app id and label
+        if: github.event_name == 'push' || inputs.install == 'beside the official app'
+        run: |
+          f=games/totk/android/apk/build_apk.py
+          sed -i "s/^PACKAGE = 'com\.aure\.totk'$/PACKAGE = 'com.aure.totk.mods'/; s/^LABEL = 'TotK Native'$/LABEL = 'TotK Native Mods'/" "$f"
+          grep -q "^PACKAGE = 'com.aure.totk.mods'$" "$f"
+          grep -q "^LABEL = 'TotK Native Mods'$" "$f"
+
+      - name: Build and audit the APK
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          python3 games/totk/android/build_release.py \
+            --ndk "$ANDROID_HOME/ndk/28.2.13676358" \
+            --turnip "$RUNNER_TEMP/official/lib/arm64-v8a/libtotk_turnip.so" \
+            --translator "$RUNNER_TEMP/official/lib/arm64-v8a/libtotk_xlate.so" \
+            --key "$RUNNER_TEMP/signing/key.pem" \
+            -o "$RUNNER_TEMP/out/totk-native-mods.apk"
+          sha256sum "$RUNNER_TEMP/out/totk-native-mods.apk"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: totk-native-mods-apk
+          path: ${{ runner.temp }}/out/totk-native-mods.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: build-logs
+          path: games/totk/build/release/logs
+          if-no-files-found: ignore
+          retention-days: 14
